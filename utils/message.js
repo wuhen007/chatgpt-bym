@@ -17,9 +17,56 @@ function pickImageUrl (elem) {
     data.preview || data.thumb || data.bigUrl || data.big_url || data.src || ''
 }
 
-/** 只在 message 是数组时可用；TRSS 的 e.message 可能是字符串（CQ 码） */
-function messageElements (e) {
-  return Array.isArray(e?.message) ? e.message : []
+/**
+ * 把 CQ 码字符串拆成消息段。
+ * TRSS 等分支的 e.message 可能是字符串；QQ 官方机器人则可能是纯文本字符串。
+ * 不在这里处理的话，@ 判断和图片收集会在这两种分支上直接失效。
+ */
+function parseCqString (raw) {
+  const elements = []
+  const pattern = /\[CQ:([a-z]+)((?:,[^\]]*)?)\]/gi
+  let last = 0
+  for (const match of raw.matchAll(pattern)) {
+    if (match.index > last) {
+      elements.push({ type: 'text', text: raw.slice(last, match.index) })
+    }
+    const params = {}
+    for (const pair of match[2].split(',')) {
+      const eq = pair.indexOf('=')
+      if (eq > 0) params[pair.slice(0, eq).trim()] = pair.slice(eq + 1)
+    }
+    const type = match[1].toLowerCase()
+    if (type === 'at') {
+      // CQ 的 name 参数个别桥接会自带 @，拼的时候别变成 @@
+      const name = String(params.name || '').replace(/^@+/, '')
+      elements.push({ type: 'at', qq: params.qq, text: name })
+    } else if (type === 'image' || type === 'mface') {
+      // 只认 url；file 往往只是本地文件名，拿去请求会 404
+      elements.push({ type, url: params.url, file: params.file })
+    } else if (type === 'face') {
+      elements.push({ type: 'face', text: params.id })
+    } else {
+      // 其它类型（json/share 等）只留类型名，正文不参与拼接，避免把结构化内容塞进 prompt
+      elements.push({ type })
+    }
+    last = match.index + match[0].length
+  }
+  if (last < raw.length) {
+    const tail = raw.slice(last)
+    if (tail) elements.push({ type: 'text', text: tail })
+  }
+  return elements
+}
+
+/** 数组消息直接用；字符串消息先当 CQ 码拆，不是 CQ 码就当一整段纯文本 */
+export function messageElements (e) {
+  if (Array.isArray(e?.message)) return e.message
+  const raw = typeof e?.message === 'string'
+    ? e.message
+    : (typeof e?.raw_message === 'string' ? e.raw_message : '')
+  if (!raw) return []
+  if (!raw.includes('[CQ:')) return [{ type: 'text', text: raw }]
+  return parseCqString(raw)
 }
 
 /**

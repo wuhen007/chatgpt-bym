@@ -1,4 +1,5 @@
 import { config } from '../config/config.js'
+import { messageElements } from './message.js'
 
 /**
  * 触发闸门：决定“这条群消息要不要让伪人接话”。
@@ -92,8 +93,8 @@ export function isAddressed (e) {
   // 其它适配器仍兼容它们提供的布尔标记。
   if (e?.atBot === true && e?.qqbot_official !== true) return true
   const selfId = String(e?.self_id || e?.bot?.uin || '')
-  if (!selfId || !Array.isArray(e?.message)) return false
-  return e.message.some(elem => {
+  if (!selfId) return false
+  return messageElements(e).some(elem => {
     if (elem?.type !== 'at') return false
     return String(elem.qq ?? elem.data?.qq ?? '') === selfId
   })
@@ -101,10 +102,9 @@ export function isAddressed (e) {
 
 function hasAtOthers (e) {
   const selfId = String(e?.self_id || e?.bot?.uin || '')
-  if (!Array.isArray(e?.message)) return false
-  return e.message.some(elem => {
+  return messageElements(e).some(elem => {
     if (elem?.type !== 'at') return false
-    // 摊平格式（TRSS/icqq）与原始 OneBot 的 data 包裹都要认
+    // 摊平格式（TRSS/icqq）、原始 OneBot 的 data 包裹、CQ 码字符串都认
     const qq = String(elem.qq ?? elem.data?.qq ?? '')
     return qq !== '' && qq !== selfId
   })

@@ -13,6 +13,133 @@ const CACHE_MAX_GROUPS = 32
 /** 同群连续触发时复用刚拉到的历史，避免每次两条网络往返 */
 const cache = new Map()
 
+/**
+ * 没触发回复的消息的短期缓存。
+ *
+ * 起因：群里 @ 了别的机器人（或别人）的消息会被触发闸门直接跳过，
+ * 而这类消息（尤其是机器人账号发的）不一定能从群历史接口里拉回来，
+ * 之后接话时模型就不知道刚才发生了什么。这里把它们记下来，
+ * 拼上下文时按 message_id / 时间+发言人+正文 与历史去重后合并。
+ */
+const RECENT_TTL_MS = 10 * 60 * 1000
+const RECENT_MAX_PER_GROUP = 30
+const RECENT_MAX_GROUPS = 32
+const recentMessages = new Map()
+
+/** 秒级/毫秒级时间戳统一成毫秒，用于排序和过期判断 */
+function toMs (timestamp) {
+  const value = Number(timestamp) || 0
+  if (value <= 0) return 0
+  return String(Math.trunc(value)).length <= 10 ? value * 1000 : value
+}
+
+function messageKey (chat) {
+  const text = String(chat?.raw_message ?? chat?.message ?? '')
+    .replace(/\[CQ:[^\]]+\]/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const userId = chat?.sender?.user_id ?? chat?.user_id ?? ''
+  return `${toMs(chat?.time)}|${userId}|${text}`
+}
+
+/**
+ * 事件时间统一成秒级数字。
+ *
+ * 三种来源的时间字段形态不同：
+ * - OB11 / icqq：`e.time` 是秒级数字
+ * - QQ 官方机器人：`e.time` 或 `e.timestamp` 可能是 ISO 8601 字符串
+ * - 兜底：取当前时间
+ */
+function eventTime (e) {
+  for (const raw of [e?.time, e?.timestamp, e?.raw_event?.timestamp]) {
+    const numeric = Number(raw)
+    if (Number.isFinite(numeric) && numeric > 0) return numeric
+    if (typeof raw === 'string' && raw.trim()) {
+      const parsed = Date.parse(raw)
+      if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed / 1000)
+    }
+  }
+  return Math.floor(Date.now() / 1000)
+}
+
+/**
+ * 记一条没有触发回复的消息，保证它出现在之后的群上下文里。
+ * 只在开启群上下文时记录 —— 关掉上下文时模型本来就不看历史。
+ */
+export function recordContextMessage (e, text) {
+  if (!config.context?.enable) return
+
+  const groupId = String(e?.group_id || e?.group?.group_id || '')
+  const content = String(text || '').trim()
+  if (!groupId || !content) return
+
+  // 官方机器人事件里发送者字段可能叫 author，id 也可能只在 author.id 上
+  const sender = e?.sender || e?.author || {}
+  const userId = sender.user_id ?? sender.id ?? e?.user_id ?? ''
+  const entry = {
+    // 官方机器人 / OB11 的 message_id 都是字符串，事件上偶尔只给 e.id
+    message_id: chatId(e) || (e?.id != null ? String(e.id) : '') || undefined,
+    time: eventTime(e),
+    sender: {
+      card: sender.card,
+      nickname: sender.nickname || sender.username || '',
+      user_id: userId,
+      role: sender.role,
+    },
+    raw_message: content,
+  }
+
+  const list = recentMessages.get(groupId) || []
+  const key = messageKey(entry)
+  if (list.some(item => (entry.message_id && item.message_id === entry.message_id) || messageKey(item) === key)) {
+    return
+  }
+
+  list.push(entry)
+  while (list.length > RECENT_MAX_PER_GROUP) list.shift()
+  // 重新插入，让 Map 的插入顺序反映「最近有活动的群」，淘汰最久没动静的
+  recentMessages.delete(groupId)
+  recentMessages.set(groupId, list)
+  while (recentMessages.size > RECENT_MAX_GROUPS) {
+    recentMessages.delete(recentMessages.keys().next().value)
+  }
+}
+
+/** 把短期缓存合并进历史，按 message_id / 内容去重，再按时间排回 oldest-first */
+function mergeRecentMessages (chats, groupId) {
+  const buffered = recentMessages.get(groupId)
+  if (!buffered?.length) return chats
+
+  const now = Date.now()
+  const alive = buffered.filter(item => now - toMs(item.time) < RECENT_TTL_MS)
+  if (alive.length === 0) {
+    recentMessages.delete(groupId)
+    return chats
+  }
+  recentMessages.set(groupId, alive)
+
+  const knownIds = new Set()
+  const knownKeys = new Set()
+  for (const chat of chats) {
+    const id = chatId(chat)
+    if (id) knownIds.add(id)
+    knownKeys.add(messageKey(chat))
+  }
+
+  const extra = alive.filter(item => {
+    if (item.message_id && knownIds.has(item.message_id)) return false
+    return !knownKeys.has(messageKey(item))
+  })
+  if (extra.length === 0) return chats
+
+  const merged = [...chats, ...extra]
+  // 时间戳齐全才重排；缺时间的（部分分支字段不同）保持原顺序，交给渲染层兜底
+  if (merged.every(chat => toMs(chat?.time) > 0)) {
+    merged.sort((a, b) => toMs(a.time) - toMs(b.time))
+  }
+  return merged
+}
+
 function cacheTTLMs () {
   const seconds = Number(config.context.cacheTTL)
   if (!Number.isFinite(seconds) || seconds <= 0) return 0
@@ -155,10 +282,11 @@ export async function buildGroupContext (e) {
   const ctx = config.context
   if (!ctx.enable) return { header: '', text: '', items: [], lines: [] }
 
-  const chats = await fetchGroupHistory(e, ctx.length)
+  const groupId = String(e?.group_id || e?.group?.group_id || 'unknown')
+  // 历史接口拿不到的（比如 @ 了别的机器人而被跳过的那几条），用本地缓存补齐
+  const chats = mergeRecentMessages(await fetchGroupHistory(e, ctx.length), groupId)
   if (chats.length === 0) return { header: '', text: '', items: [], lines: [] }
 
-  const groupId = String(e?.group_id || e?.group?.group_id || 'unknown')
   const groupName = e?.group?.name || e?.group_name || 'unknown'
 
   const header = renderTemplate(ctx.header, {
@@ -202,4 +330,5 @@ export async function buildGroupContext (e) {
 
 export function clearContextCache () {
   cache.clear()
+  recentMessages.clear()
 }
