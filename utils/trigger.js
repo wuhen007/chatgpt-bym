@@ -20,6 +20,7 @@ export const SKIP = {
   MUTED: '命中屏蔽词',
   AT_OTHERS: '在 @ 别人',
   SELF: '机器人自己发的',
+  BOT_SENDER: '机器人账号发送的',
   NO_LUCK: '未命中概率',
 }
 
@@ -57,8 +58,12 @@ export function precheck (e, text, options = {}) {
   if (mute.some(word => word && content.includes(word))) return SKIP.MUTED
 
   const selfId = String(e?.self_id || e?.bot?.uin || '')
-  const senderId = String(e?.user_id || e?.sender?.user_id || '')
+  const senderId = String(e?.user_id || e?.sender?.user_id || e?.author?.id || e?.author?.member_openid || '')
   if (selfId && senderId === selfId) return SKIP.SELF
+
+  // 机器人账号发的消息一律不接话，哪怕它 @ 了机器人自己 ——
+  // 两个机器人互相回应会无限对聊下去，而且每一轮都可能命中关键词。
+  if (isBotSender(e)) return SKIP.BOT_SENDER
 
   // 用原始消息段判断而不是正则扫文本：@ 后面跟的东西不一定是昵称，
   // 正则会被“邮箱是 a@b.com”这类内容误伤。
@@ -74,11 +79,35 @@ export function precheck (e, text, options = {}) {
 }
 
 /**
+ * 发送者是不是机器人账号。
+ *
+ * QQ 官方机器人的群消息事件里 `author.bot` 是标准字段（GroupUser），
+ * 桥接可能把 author 摊到 sender 或 raw_event.author 上，几处都认。
+ *
+ * OB11 / TRSS 的消息段里没有机器人标记，协议层拿不到，只能靠
+ * `trigger.botIds` 手动列出群里其他机器人的账号（QQ 号或 OpenID）。
+ * 自己的号不用写，precheck 的 SELF 分支已经挡掉。
+ */
+export function isBotSender (e) {
+  for (const who of [e?.sender, e?.author, e?.raw_event?.author, e?.raw_event?.sender, e?.raw_event?.d?.author]) {
+    if (who?.bot === true) return true
+  }
+  // 少数适配器会直接给布尔，不在 sender 对象里
+  if (e?.isBot === true || e?.is_bot === true || e?.sender?.is_bot === true) return true
+
+  const senderId = String(e?.user_id || e?.sender?.user_id || e?.author?.id || e?.author?.member_openid || '')
+  if (!senderId) return false
+  const bots = (config.trigger.botIds || []).map(String)
+  return bots.includes(senderId)
+}
+
+/**
  * 这条消息是不是在跟机器人说话（@ 了它，或者回复了它的消息）。
  *
  * 只认消息段，不用正则扫文本 —— 文本里的 "@" 可能是邮箱。
- * 三种来源都要认：
+ * 四种来源都要认：
  * - `e.atBot`：部分分支直接给的布尔（TRSS 有）
+ * - `e.mentions`：QQ 官方全量模式的标准字段，`is_you` 标明是不是 @ 的当前机器人
  * - 摊平格式：TRSS/icqq 把 `data` 摊平了，读 `elem.qq`
  * - 原始 OneBot：读 `elem.data.qq`
  */
@@ -89,6 +118,7 @@ export function isAddressed (e) {
     // 旧桥接未开启全量时只会收到 @ 事件；全量开启后不能依赖 atBot。
     if (!e.qqbot_event && e.qqbot_full_volume === false && e.atBot === true) return true
   }
+  if (officialMentions(e).some(item => item?.is_you === true)) return true
   // QQ 官方机器人旧桥接会把所有群消息都标成 atBot；不能单独信任此标记。
   // 其它适配器仍兼容它们提供的布尔标记。
   if (e?.atBot === true && e?.qqbot_official !== true) return true
@@ -100,7 +130,15 @@ export function isAddressed (e) {
   })
 }
 
+/** 官方全量模式：mentions 里的 is_you / is_others 是比正文更可靠的 @ 来源 */
+function officialMentions (e) {
+  const list = e?.mentions || e?.raw_event?.mentions
+  return Array.isArray(list) ? list : []
+}
+
 function hasAtOthers (e) {
+  // 只在 is_you 明确为 false 时采信：缺字段时退回消息段判断，避免把 @ 自己误判成 @ 别人
+  if (officialMentions(e).some(item => item?.is_you === false)) return true
   const selfId = String(e?.self_id || e?.bot?.uin || '')
   return messageElements(e).some(elem => {
     if (elem?.type !== 'at') return false

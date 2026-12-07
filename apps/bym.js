@@ -98,10 +98,12 @@ export class Bym extends plugin {
     const decision = evaluate(e, text)
 
     if (!decision.pass) {
-      // @ 了别人（尤其是别的机器人）的消息不接话，但也不能丢 ——
-      // 这类消息不一定能靠群历史接口补回来，先记进短期缓存，
-      // 之后接话拼上下文时模型才看得到。
-      if (decision.reason === SKIP.AT_OTHERS) recordContextMessage(e, text)
+      // @ 了别人、或者干脆是机器人账号发的消息：不接话，但也不能丢 ——
+      // 这类消息不一定能靠群历史接口补回来（尤其是别的机器人发的），
+      // 先记进短期缓存，之后接话拼上下文时模型才看得到。
+      if (decision.reason === SKIP.AT_OTHERS || decision.reason === SKIP.BOT_SENDER) {
+        recordContextMessage(e, text)
+      }
       // 未命中的原因只在 debug 下打，避免刷日志
       globalThis.logger?.debug?.(`[bym] 跳过：${decision.reason || '未知'}${decision.reason === SKIP.NO_LUCK ? `（骰子 ${decision.dice.toFixed(3)} / 概率 ${config.trigger.probability}）` : ''}`)
       return

@@ -73,18 +73,19 @@ export function recordContextMessage (e, text) {
   const content = String(text || '').trim()
   if (!groupId || !content) return
 
-  // 官方机器人事件里发送者字段可能叫 author，id 也可能只在 author.id 上
+  // 官方机器人事件里发送者字段叫 author（id / member_openid / username / member_role），
+  // OB11 则是 sender（user_id / nickname / card / role），两边都认
   const sender = e?.sender || e?.author || {}
-  const userId = sender.user_id ?? sender.id ?? e?.user_id ?? ''
+  const userId = sender.user_id ?? sender.id ?? sender.member_openid ?? e?.user_id ?? ''
   const entry = {
     // 官方机器人 / OB11 的 message_id 都是字符串，事件上偶尔只给 e.id
     message_id: chatId(e) || (e?.id != null ? String(e.id) : '') || undefined,
     time: eventTime(e),
     sender: {
-      card: sender.card,
-      nickname: sender.nickname || sender.username || '',
+      card: sender.card || sender.member_nickname,
+      nickname: sender.nickname || sender.username || sender.member_nickname || '',
       user_id: userId,
-      role: sender.role,
+      role: sender.role || sender.member_role,
     },
     raw_message: content,
   }

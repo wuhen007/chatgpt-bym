@@ -139,6 +139,10 @@ const DEFAULTS = {
     addressedBypassCooldown: true,
     // 忽略 @ 了别人的消息（避免抢答）
     ignoreAtOthers: true,
+    // 群里其他机器人的账号（QQ 号 / OpenID），这些号发的消息一律不接话。
+    // QQ 官方机器人事件自带 author.bot，不需要填；OB11 / TRSS 协议没有
+    // 机器人标记，只能在这里手动列出，否则无法区分机器人和真人。
+    botIds: [],
     // 忽略以指令前缀开头的消息
     ignoreCommandPrefixes: ['#', '/'],
     // 允许触发的最短/最长消息长度（字符）
